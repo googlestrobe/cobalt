@@ -286,7 +286,11 @@ source_set("common") {
   } else if (is_ios && target_platform == "tvos") {
     sources += [ "app/cobalt_switch_defaults_tvos.cc" ]
   } else if (is_android) {
-    sources += [ "app/cobalt_switch_defaults_android.cc" ]
+    sources += [
+      "app/address_space_trace_android.cc",
+      "app/address_space_trace_android.h",
+      "app/cobalt_switch_defaults_android.cc",
+    ]
   }
 
   if (use_evergreen) {
@@ -314,6 +318,7 @@ source_set("common") {
     "//cobalt/utility",
     "//components/memory_system",
     "//content/public/app",
+    "//gin",
     "//gpu/command_buffer/service",
     "//gpu/config",
     "//media",

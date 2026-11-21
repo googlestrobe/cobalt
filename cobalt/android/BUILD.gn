@@ -422,6 +422,15 @@ shared_library_with_jni("libchrobalt") {
     ]
   }
   sources = [ "cobalt_library_loader.cc" ]
+
+  # Address-space instrument (cobalt/app/address_space_trace_android.cc):
+  # route every mapping call made inside libchrobalt through its wrappers.
+  ldflags = [
+    "-Wl,--wrap=mmap",
+    "-Wl,--wrap=mmap64",
+    "-Wl,--wrap=munmap",
+    "-Wl,--wrap=mremap",
+  ]
   configs -= [ "//build/config/android:hide_all_but_jni_onload" ]
   configs += [ "//build/config/android:hide_all_but_jni" ]
   if (is_official_build) {

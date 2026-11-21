@@ -42,6 +42,7 @@
 #if BUILDFLAG(IS_STARBOARD) || BUILDFLAG(IS_ANDROIDTV) || BUILDFLAG(IS_IOS_TVOS)
 #include "cobalt/browser/hang_watcher_delegate_impl.h"
 #endif
+#include "cobalt/app/address_space_trace_android.h"
 #if !BUILDFLAG(IS_COBALT_HERMETIC_BUILD)
 #include "cobalt/app/cobalt_crash_reporter_client.h"
 #include "components/crash/core/app/crashpad.h"  // nogncheck
@@ -160,6 +161,9 @@ std::optional<int> CobaltMainDelegate::BasicStartupComplete() {
   CHECK_CALLED_ON_VALID_THREAD(thread_checker_);
 #if BUILDFLAG(IS_ANDROIDTV)
   starboard::StarboardBridge::GetInstance()->SetStartupMilestone(14);
+#endif
+#if BUILDFLAG(IS_ANDROID)
+  InitAddressSpaceInstrument();
 #endif
   base::CommandLine* cl = base::CommandLine::ForCurrentProcess();
   cl->AppendSwitch(switches::kEnableAggressiveDOMStorageFlushing);
