@@ -743,4 +743,10 @@ void DecoderBufferAllocator::TryFlushAllocationLog_Locked() {
 }
 #endif  // !BUILDFLAG(COBALT_IS_RELEASE_BUILD)
 
+// LOCAL ONLY (lab): for media/filters and Blink, which declare it locally
+// rather than take a GN dependency on //media/starboard.
+void LabLogPoolState(const std::string& event) {
+  DecoderBufferAllocator::LogLabPoolState(event.c_str());
+}
+
 }  // namespace media

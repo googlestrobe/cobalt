@@ -5,6 +5,7 @@
 #include "third_party/blink/renderer/platform/media/web_media_player_impl.h"
 
 #include <algorithm>
+#include <sstream>  // LOCAL ONLY (lab)
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -134,6 +135,13 @@ struct CrossThreadCopier<media::VideoTransformation>
 };
 
 }  // namespace WTF
+
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+namespace media {
+// LOCAL ONLY (lab): defined in media/starboard/decoder_buffer_allocator.cc.
+void LabLogPoolState(const std::string& event);
+}  // namespace media
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 
 namespace blink {
 
@@ -620,6 +628,17 @@ WebMediaPlayerImpl::WebMediaPlayerImpl(
 WebMediaPlayerImpl::~WebMediaPlayerImpl() {
   DVLOG(1) << __func__;
   DCHECK(main_task_runner_->BelongsToCurrentThread());
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  {
+    // LOCAL ONLY (lab).
+    std::ostringstream s;
+    s << "wmpi_destroy wmpi=" << static_cast<const void*>(this)
+      << " suspended=" << pipeline_controller_->IsSuspended()
+      << " pipeline_suspended=" << pipeline_controller_->IsPipelineSuspended()
+      << " paused=" << paused_ << " ready=" << ready_state_;
+    media::LabLogPoolState(s.str());
+  }
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 
   ReportSessionUMAs();
 
@@ -1868,6 +1887,15 @@ void WebMediaPlayerImpl::OnPipelineStarted(media::PipelineStatus status) {
 }
 
 void WebMediaPlayerImpl::OnPipelineSuspended() {
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  {
+    // LOCAL ONLY (lab).
+    std::ostringstream s;
+    s << "wmpi_suspended wmpi=" << static_cast<const void*>(this)
+      << " paused=" << paused_;
+    media::LabLogPoolState(s.str());
+  }
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
   // Add a log event so the player shows up as "SUSPENDED" in media-internals.
   media_log_->AddEvent<MediaLogEvent::kSuspended>();
 
@@ -1943,12 +1971,29 @@ void WebMediaPlayerImpl::OnBeforePipelineResume() {
 
 void WebMediaPlayerImpl::OnPipelineResumed() {
   is_pipeline_resuming_ = false;
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  {
+    // LOCAL ONLY (lab).
+    std::ostringstream s;
+    s << "wmpi_resumed wmpi=" << static_cast<const void*>(this);
+    media::LabLogPoolState(s.str());
+  }
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 
   UpdateBackgroundVideoOptimizationState();
 }
 
 void WebMediaPlayerImpl::OnChunkDemuxerOpened(media::ChunkDemuxer* demuxer) {
   DCHECK(main_task_runner_->BelongsToCurrentThread());
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  {
+    // LOCAL ONLY (lab): ties a ChunkDemuxer to its player.
+    std::ostringstream s;
+    s << "wmpi_mse_open wmpi=" << static_cast<const void*>(this)
+      << " dmx=" << static_cast<const void*>(demuxer);
+    media::LabLogPoolState(s.str());
+  }
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
   client_->MediaSourceOpened(std::make_unique<WebMediaSourceImpl>(demuxer));
 }
 

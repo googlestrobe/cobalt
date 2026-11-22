@@ -5,6 +5,7 @@
 #include "media/filters/chunk_demuxer.h"
 
 #include <algorithm>
+#include <sstream>  // LOCAL ONLY (lab)
 #include <limits>
 #include <memory>
 #include <utility>
@@ -103,6 +104,28 @@ bool ParseMimeType(const std::string& mime_type,
 }  // namespace
 
 namespace media {
+
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+// LOCAL ONLY (lab): defined in media/starboard/decoder_buffer_allocator.cc.
+void LabLogPoolState(const std::string& event);
+
+namespace {
+// LOCAL ONLY (lab): "ASPOOL dmx_<event> dmx=0x.. buffered_kb=N alloc_kb=.."
+// buffered = streams still attached + streams removed by RemoveId() (the
+// element closes the MediaSource before the player goes, so on a normal unload
+// all buffered data sits in removed_streams_).
+void LabLogDemuxer(const char* event,
+                   const void* demuxer,
+                   int64_t attached,
+                   int64_t removed) {
+  std::ostringstream s;
+  s << "dmx_" << event << " dmx=" << demuxer
+    << " buffered_kb=" << (attached + removed) / 1024
+    << " removed_kb=" << removed / 1024;
+  LabLogPoolState(s.str());
+}
+}  // namespace
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 
 ChunkDemuxerStream::ChunkDemuxerStream(Type type, MediaTrack::Id media_track_id)
     : type_(type),
@@ -268,7 +291,9 @@ base::TimeDelta ChunkDemuxerStream::GetBufferedDuration() const {
 
 size_t ChunkDemuxerStream::GetMemoryUsage() const {
   base::AutoLock auto_lock(lock_);
-  return stream_->GetMemoryUsage();
+  // LOCAL ONLY (lab): null-safe, since the lab logs call this at Shutdown and
+  // destruction, where a stream whose track failed to add has no stream_.
+  return stream_ ? stream_->GetMemoryUsage() : 0;
 }
 
 void ChunkDemuxerStream::OnStartOfCodedFrameGroup(DecodeTimestamp start_dts,
@@ -531,6 +556,9 @@ ChunkDemuxer::ChunkDemuxer(
   DCHECK(open_cb_);
   DCHECK(encrypted_media_init_data_cb_);
   MEDIA_LOG(INFO, media_log_) << GetDisplayName();
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  LabLogDemuxer("create", this, 0, 0);  // LOCAL ONLY (lab)
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 }
 
 std::string ChunkDemuxer::GetDisplayName() const {
@@ -1597,17 +1625,35 @@ void ChunkDemuxer::UnmarkEndOfStream() {
 
 void ChunkDemuxer::Shutdown() {
   DVLOG(1) << "Shutdown()";
-  base::AutoLock auto_lock(lock_);
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  int64_t lab_attached = 0;  // LOCAL ONLY (lab)
+  int64_t lab_removed = 0;   // LOCAL ONLY (lab)
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
+  {
+    base::AutoLock auto_lock(lock_);
 
-  if (state_ == SHUTDOWN)
-    return;
+    if (state_ == SHUTDOWN)
+      return;
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+    // LOCAL ONLY (lab): summed under lock_, logged after it is released.
+    for (const auto& s : audio_streams_)
+      lab_attached += s->GetMemoryUsage();
+    for (const auto& s : video_streams_)
+      lab_attached += s->GetMemoryUsage();
+    for (const auto& s : removed_streams_)
+      lab_removed += s->GetMemoryUsage();
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 
-  ShutdownAllStreams();
+    ShutdownAllStreams();
 
-  ChangeState_Locked(SHUTDOWN);
+    ChangeState_Locked(SHUTDOWN);
 
-  if (seek_cb_)
-    RunSeekCB_Locked(PIPELINE_ERROR_ABORT);
+    if (seek_cb_)
+      RunSeekCB_Locked(PIPELINE_ERROR_ABORT);
+  }
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  LabLogDemuxer("shutdown", this, lab_attached, lab_removed);  // LOCAL ONLY
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 }
 
 void ChunkDemuxer::SetMemoryLimitsForTest(DemuxerStream::Type type,
@@ -1633,6 +1679,21 @@ void ChunkDemuxer::ChangeState_Locked(State new_state) {
 
 ChunkDemuxer::~ChunkDemuxer() {
   DCHECK_NE(state_, INITIALIZED);
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  // LOCAL ONLY (lab): logged before the streams (and their buffers) go.
+  int64_t lab_attached = 0;
+  int64_t lab_removed = 0;
+  {
+    base::AutoLock auto_lock(lock_);
+    for (const auto& s : audio_streams_)
+      lab_attached += s->GetMemoryUsage();
+    for (const auto& s : video_streams_)
+      lab_attached += s->GetMemoryUsage();
+    for (const auto& s : removed_streams_)
+      lab_removed += s->GetMemoryUsage();
+  }
+  LabLogDemuxer("destroy", this, lab_attached, lab_removed);
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 }
 
 void ChunkDemuxer::ReportError_Locked(PipelineStatus error) {
