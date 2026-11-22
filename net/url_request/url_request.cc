@@ -4,6 +4,10 @@
 
 #include "net/url_request/url_request.h"
 
+#include <algorithm>
+#include <deque>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/compiler_specific.h"
@@ -15,6 +19,8 @@
 #include "base/notreached.h"
 #include "base/rand_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/logging.h"
+#include "base/no_destructor.h"
 #include "base/synchronization/lock.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/types/optional_util.h"
@@ -30,6 +36,7 @@
 #include "net/base/network_delegate.h"
 #include "net/base/network_isolation_partition.h"
 #include "net/base/upload_data_stream.h"
+#include "net/base/url_util.h"
 #include "net/cert/x509_certificate.h"
 #include "net/cookies/cookie_setting_override.h"
 #include "net/cookies/cookie_store.h"
@@ -57,6 +64,40 @@
 #include "url/origin.h"
 
 namespace net {
+
+namespace {
+
+// LOCAL ONLY (lab): logs "ASCPN cpn=<id> kind=qoe|vp" once per playback id
+// seen on a QoE stats or videoplayback request, to tie lab runs to
+// server-side playback logs. Logs nothing else from the URL.
+void LogLabPlaybackId(const GURL& url) {
+  const std::string_view path = url.path_piece();
+  const char* kind = nullptr;
+  if (path.find("/api/stats/qoe") != std::string_view::npos) {
+    kind = "qoe";
+  } else if (path.find("videoplayback") != std::string_view::npos) {
+    kind = "vp";
+  } else {
+    return;
+  }
+  std::string cpn;
+  if (!GetValueForKeyInQuery(url, "cpn", &cpn) || cpn.empty()) {
+    return;
+  }
+  static base::NoDestructor<base::Lock> lock;
+  static base::NoDestructor<std::deque<std::string>> seen;
+  base::AutoLock auto_lock(*lock);
+  if (std::find(seen->begin(), seen->end(), cpn) != seen->end()) {
+    return;
+  }
+  seen->push_back(cpn);
+  if (seen->size() > 256) {
+    seen->pop_front();
+  }
+  LOG(INFO) << "ASCPN cpn=" << cpn << " kind=" << kind;
+}
+
+}  // namespace
 
 namespace {
 
@@ -585,6 +626,7 @@ void URLRequest::set_allow_credentials(bool allow_credentials) {
 
 void URLRequest::Start() {
   DCHECK(delegate_);
+  LogLabPlaybackId(url());  // LOCAL ONLY (lab)
 
   // We do not support credentials with a non-general
   // NetworkIsolationPartition.
