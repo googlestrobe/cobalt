@@ -16,8 +16,15 @@
 
 #include <sys/mman.h>  // For MADV_COLD
 
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <string.h>
+
 #include <algorithm>
 #include <atomic>
+#include <ostream>
 
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
@@ -55,6 +62,83 @@ std::optional<size_t> g_release_idle_keep_blocks_for_testing;
 
 // See DecoderBufferAllocator::SetAppConcealed().
 std::atomic<bool> g_app_concealed{false};
+// LOCAL ONLY (lab): free address space between consecutive mappings before
+// [vectors]/[vsyscall] (the lab harness's UMA region, squeeze holes included),
+// as " gap_kb=<largest hole> slots5=<sum of floor(hole / 5 MiB)>
+// free_kb_ge1m=<free KB in holes >= 1 MiB> holes_ge5m=<holes >= 5 MiB>".
+// Reads /proc/self/maps with read() into a stack buffer: no heap allocation.
+struct LabFreeSpace {
+  char text[112];
+};
+std::ostream& operator<<(std::ostream& os, const LabFreeSpace& f) {
+  return os << f.text;
+}
+LabFreeSpace LabFreeSpaceFields() {
+  constexpr uintptr_t kMiB = 1024 * 1024;
+  uintptr_t prev_end = 0;
+  uintptr_t best = 0;
+  uintptr_t slots5 = 0;
+  uintptr_t free_ge1m = 0;
+  uintptr_t holes_ge5m = 0;
+  const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    char buf[4096];
+    size_t have = 0;
+    bool done = false;
+    while (!done) {
+      const ssize_t n = read(fd, buf + have, sizeof(buf) - 1 - have);
+      if (n <= 0) {
+        break;
+      }
+      have += static_cast<size_t>(n);
+      buf[have] = '\0';
+      char* line = buf;
+      char* nl;
+      while ((nl = strchr(line, '\n')) != nullptr) {
+        *nl = '\0';
+        if (strstr(line, "[vectors]") || strstr(line, "[vsyscall]")) {
+          done = true;
+          break;
+        }
+        char* end = nullptr;
+        const unsigned long a = strtoul(line, &end, 16);
+        if (end && *end == '-') {
+          const unsigned long b = strtoul(end + 1, nullptr, 16);
+          if (prev_end > 0 && a > prev_end) {
+            const uintptr_t hole = a - prev_end;
+            best = std::max(best, hole);
+            slots5 += hole / (5 * kMiB);
+            if (hole >= kMiB) {
+              free_ge1m += hole;
+            }
+            if (hole >= 5 * kMiB) {
+              ++holes_ge5m;
+            }
+          }
+          if (b > prev_end) {
+            prev_end = b;
+          }
+        }
+        line = nl + 1;
+      }
+      // Keep the partial last line for the next read.
+      have = strlen(line);
+      memmove(buf, line, have);
+      if (have >= sizeof(buf) - 1) {
+        have = 0;  // A line longer than the buffer: drop it.
+      }
+    }
+    close(fd);
+  }
+  LabFreeSpace out;
+  snprintf(out.text, sizeof(out.text),
+           " gap_kb=%lu slots5=%lu free_kb_ge1m=%lu holes_ge5m=%lu",
+           static_cast<unsigned long>(best / 1024),
+           static_cast<unsigned long>(slots5),
+           static_cast<unsigned long>(free_ge1m / 1024),
+           static_cast<unsigned long>(holes_ge5m));
+  return out;
+}
 
 }  // namespace
 
@@ -169,6 +253,16 @@ bool DecoderBufferAllocator::IsAppConcealedForTesting() {
 }
 
 // static
+void DecoderBufferAllocator::LogLabPoolState(const char* event) {
+  DecoderBufferAllocator* self = Get();
+  const size_t allocated = self ? self->GetAllocatedMemory() : 0;
+  const size_t capacity = self ? self->GetCurrentMemoryCapacity() : 0;
+  LOG(INFO) << "ASPOOL " << event << " alloc_kb=" << allocated / 1024
+            << " cap_kb=" << capacity / 1024
+            << LabFreeSpaceFields();
+}
+
+// static
 DecoderBufferAllocator* DecoderBufferAllocator::Get() {
   return static_cast<DecoderBufferAllocator*>(DecoderBuffer::Allocator::Get());
 }
@@ -257,6 +351,11 @@ void DecoderBufferAllocator::Free(DemuxerStream::Type type,
   }
 #endif  // !BUILDFLAG(COBALT_IS_RELEASE_BUILD)
 
+  // LOCAL ONLY (lab): log every emptying by the last Free(), in every arm.
+  if (strategy_ && strategy_->GetAllocated() == 0) {
+    LOG(INFO) << "ASPOOL empty cap_kb=" << strategy_->GetCapacity() / 1024
+              << LabFreeSpaceFields();
+  }
   MaybeResetStrategy_Locked();
   MaybeReleaseIdleBlocks_Locked();
 }
@@ -275,6 +374,10 @@ void DecoderBufferAllocator::MaybeReleaseIdleBlocks_Locked() {
   const size_t released =
       strategy_->ReleaseIdleBlocks(release_idle_keep_blocks_);
   if (released > 0) {
+    // LOCAL ONLY (lab).
+    LOG(INFO) << "ASPOOL release freed_kb=" << released / 1024
+              << " cap_kb=" << strategy_->GetCapacity() / 1024
+              << LabFreeSpaceFields();
     VLOG(1) << "Released " << released << " bytes of idle media pool blocks; "
             << strategy_->GetCapacity() << " bytes remain.";
   }

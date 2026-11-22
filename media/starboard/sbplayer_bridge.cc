@@ -399,6 +399,7 @@ SbPlayerBridge::~SbPlayerBridge() {
 
   if (SbPlayerIsValid(player_)) {
     DestroyPlayer();
+    DecoderBufferAllocator::LogLabPoolState("destroy");  // LOCAL ONLY (lab)
   }
   // Only for a player torn down in the foreground: not one whose SbPlayer
   // Suspend() already destroyed (conceal), nor any teardown while the app is
@@ -686,6 +687,7 @@ void SbPlayerBridge::Suspend() {
   state_ = kSuspended;
 
   DestroyPlayer();
+  DecoderBufferAllocator::LogLabPoolState("suspend");  // LOCAL ONLY (lab)
 }
 
 void SbPlayerBridge::Resume(SbWindow window) {
@@ -875,6 +877,7 @@ void SbPlayerBridge::CreatePlayer() {
         &extension_features);
   }
 
+  DecoderBufferAllocator::LogLabPoolState("create");  // LOCAL ONLY (lab)
   player_ = CreateWithUmaLatency([&] {
     return sbplayer_interface_->Create(
         window_, &creation_param, &SbPlayerBridge::DeallocateSampleCB,

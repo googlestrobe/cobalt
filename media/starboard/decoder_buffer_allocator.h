@@ -147,6 +147,10 @@ class DecoderBufferAllocator : public DecoderBuffer::Allocator,
   static void SetAppConcealed(bool concealed);
   // Testing: the value last passed to SetAppConcealed().
   static bool IsAppConcealedForTesting();
+  // LOCAL ONLY (lab): logs "ASPOOL <event> alloc_kb=.. cap_kb=.. gap_kb=..",
+  // where gap_kb is the largest free address-space gap.
+  static void LogLabPoolState(const char* event);
+
 
   // DecoderBuffer::Allocator methods.
   Handle Allocate(DemuxerStream::Type type, size_t size) override;
