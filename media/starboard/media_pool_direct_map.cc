@@ -171,6 +171,10 @@ bool MediaPoolDirectMap::Unmap(void* memory) {
   }
   const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
   munmap(reinterpret_cast<void*>(start - page), size + 2 * page);
+  // LOCAL ONLY (lab): the unmapped range, guard pages included, so crash
+  // addresses can be checked against released blocks.
+  LOG(INFO) << "ASPOOL unmap range=0x" << std::hex << (start - page) << "-0x"
+            << (start + size + page) << std::dec << " kb=" << size / 1024;
   return true;
 }
 
