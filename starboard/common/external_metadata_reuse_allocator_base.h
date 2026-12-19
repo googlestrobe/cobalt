@@ -63,6 +63,12 @@ class ExternalMetadataReuseAllocatorBase : public ReuseAllocatorBase {
   // can't grow that far.
   bool EnsureHeadroom(size_t bytes);
 
+  // If nothing is allocated, unmaps all but the first `keep_blocks` fallback
+  // blocks and returns the bytes released; otherwise returns 0. Does nothing
+  // when a decommit mode (on idle, or only on memory pressure) manages idle
+  // blocks itself.
+  size_t ReleaseIdleBlocks(size_t keep_blocks);
+
  protected:
   class MemoryBlock {
    public:

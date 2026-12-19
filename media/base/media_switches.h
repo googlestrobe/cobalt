@@ -240,6 +240,9 @@ MEDIA_EXPORT BASE_DECLARE_FEATURE_PARAM(
     bool,
     kCobaltDecoderBufferDecommitReleaseRetainedOnCritical);
 MEDIA_EXPORT BASE_DECLARE_FEATURE(kCobaltMediaPoolSoftFail);
+MEDIA_EXPORT BASE_DECLARE_FEATURE(kCobaltMediaPoolReleaseIdleBlocks);
+MEDIA_EXPORT extern const base::FeatureParam<int>
+    kCobaltMediaPoolReleaseIdleBlocksKeepBlocks;
 MEDIA_EXPORT BASE_DECLARE_FEATURE(kCobaltInPlaceMediaSourceParser);
 MEDIA_EXPORT BASE_DECLARE_FEATURE_PARAM(
     bool,

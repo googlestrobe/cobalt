@@ -192,6 +192,21 @@ bool ExternalMetadataReuseAllocatorBase::EnsureHeadroom(size_t bytes) {
       });
 }
 
+size_t ExternalMetadataReuseAllocatorBase::ReleaseIdleBlocks(
+    size_t keep_blocks) {
+  if (total_allocated_ != 0 || enable_decommit_on_idle_ ||
+      enable_decommit_only_on_memory_pressure_) {
+    return 0;
+  }
+  free_blocks_.clear();
+  const size_t released = ReleaseFallbackBlocksAfter(keep_blocks);
+  EnumerateFallbackAllocations(
+      [this](intptr_t index, void* address, size_t size) {
+        AddFreeBlock(MemoryBlock(static_cast<int>(index), address, size));
+      });
+  return released;
+}
+
 void ExternalMetadataReuseAllocatorBase::PrintAllocations(
     bool align_allocated_size,
     int max_allocations_to_print) const {

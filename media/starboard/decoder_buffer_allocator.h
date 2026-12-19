@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 
@@ -99,6 +100,11 @@ class DecoderBufferAllocator : public DecoderBuffer::Allocator,
     virtual void DecommitAllDecommitableBlocks(
         bool include_retained_blocks) = 0;
     virtual void TryToDecommitOneBlock() = 0;
+
+    // If nothing is allocated, returns all but the first `keep_blocks` pool
+    // blocks to the system and returns the bytes released; otherwise returns
+    // 0. Strategies that can't release blocks return 0.
+    virtual size_t ReleaseIdleBlocks(size_t keep_blocks) { return 0; }
   };
 
   using StrategyCreateCB =
@@ -115,6 +121,32 @@ class DecoderBufferAllocator : public DecoderBuffer::Allocator,
 
   // Updates whether the application is currently suspended.
   void SetSuspended(bool is_suspended);
+
+  // Makes allocators constructed afterwards release idle blocks as with
+  // kCobaltMediaPoolReleaseIdleBlocks, keeping `keep_blocks` (on any
+  // architecture), or restores the feature's behavior with std::nullopt.
+  static void SetReleaseIdleBlocksForTesting(std::optional<size_t> keep_blocks);
+
+  // Called when an SbPlayer is destroyed. With
+  // kCobaltMediaPoolReleaseIdleBlocks the pool releases its idle blocks the
+  // next time it becomes empty (or now, if it already is), unless something is
+  // allocated first. Emptying the pool for any other reason (a seek or flush
+  // after the app removed its buffered data) releases nothing. Known gap: if
+  // another player already holds buffers when one is destroyed and then empties
+  // the pool by a seek before allocating, the release happens then. Does
+  // nothing while the app is concealed (see SetAppConcealed()).
+  void NotifyPlayerDestroyed();
+
+  // Called by the shell when its WebContents becomes hidden (true) or visible
+  // again (false), on either lifecycle path (Starboard conceal or Android
+  // activity visibility). While hidden, player teardowns don't arm the
+  // kCobaltMediaPoolReleaseIdleBlocks release, and a release armed earlier
+  // doesn't fire if the pool empties: a release while hidden can't serve the
+  // next foreground playback, and the earlier release-on-background feature
+  // (CobaltReleaseMemoryOnBackground) cost player reloads. Thread-safe.
+  static void SetAppConcealed(bool concealed);
+  // Testing: the value last passed to SetAppConcealed().
+  static bool IsAppConcealedForTesting();
 
   // DecoderBuffer::Allocator methods.
   Handle Allocate(DemuxerStream::Type type, size_t size) override;
@@ -206,12 +238,21 @@ class DecoderBufferAllocator : public DecoderBuffer::Allocator,
   // Releases the pool once it holds no allocations, if it is allocated on
   // demand or a strategy switch is pending.
   void MaybeResetStrategy_Locked() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  // With kCobaltMediaPoolReleaseIdleBlocks (32-bit only), returns the idle
+  // pool's blocks beyond the first few to the system once nothing is
+  // allocated.
+  void MaybeReleaseIdleBlocks_Locked() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
 #if !BUILDFLAG(COBALT_IS_RELEASE_BUILD)
   void TryFlushAllocationLog_Locked() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 #endif  // !BUILDFLAG(COBALT_IS_RELEASE_BUILD)
 
   const bool is_memory_pool_allocated_on_demand_;
+  // kCobaltMediaPoolReleaseIdleBlocks, read at construction (32-bit only).
+  bool release_idle_blocks_ = false;
+  size_t release_idle_keep_blocks_ = 0;
+  // Set by NotifyPlayerDestroyed(), cleared by the next allocation or release.
+  bool release_on_idle_pending_ GUARDED_BY(mutex_) = false;
   const int initial_capacity_;
   const int allocation_unit_;
 

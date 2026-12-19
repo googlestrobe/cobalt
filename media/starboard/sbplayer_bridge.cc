@@ -38,6 +38,7 @@
 #include "media/base/starboard/sbmedia_histograms.h"
 #include "media/base/timestamp_constants.h"
 #include "media/starboard/buildflags.h"
+#include "media/starboard/decoder_buffer_allocator.h"
 #include "media/starboard/starboard_utils.h"
 #include "starboard/common/media.h"
 #include "starboard/common/once.h"
@@ -398,6 +399,13 @@ SbPlayerBridge::~SbPlayerBridge() {
 
   if (SbPlayerIsValid(player_)) {
     DestroyPlayer();
+  }
+  // Only for a player torn down in the foreground: not one whose SbPlayer
+  // Suspend() already destroyed (conceal), nor any teardown while the app is
+  // concealed (DecoderBufferAllocator checks that).
+  if (DecoderBufferAllocator* allocator = DecoderBufferAllocator::Get();
+      allocator && state_ != kSuspended) {
+    allocator->NotifyPlayerDestroyed();
   }
 }
 

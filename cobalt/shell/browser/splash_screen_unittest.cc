@@ -39,6 +39,7 @@
 
 #if BUILDFLAG(USE_STARBOARD_MEDIA)
 #include "media/base/starboard/sbmedia_interface.h"
+#include "media/starboard/decoder_buffer_allocator.h"
 #include "media/starboard/mock_sbplayer_interface.h"
 #include "media/starboard/sbplayer_interface.h"
 #include "starboard/media.h"
@@ -77,6 +78,10 @@ class SplashScreenTest : public ShellTestBase {
     SplashScreenMetrics::ResetForTesting();
     Shell::SetCanSplashScreenPlayVideoForTesting(std::nullopt);
     ShellTestBase::TearDown();
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+    // Shells set it, and nothing clears it when they close.
+    media::DecoderBufferAllocator::SetAppConcealed(false);
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
   }
 
  protected:
@@ -1217,6 +1222,37 @@ TEST_F(SplashScreenTest, VideoSplashScreenHidesMainPageUntilSwitch) {
   EXPECT_CALL(*platform_, CleanUp(shell));
   shell->Close();
 }
+
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+// The main page that the video splash screen hides counts as concealed for the
+// media pool's idle-block release, and as visible again once the splash screen
+// switches to it.
+TEST_F(SplashScreenTest, VideoSplashScreenSwitchMarksMediaPoolAppVisible) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(
+      cobalt::features::kForceVideoSplashScreen);
+  Shell* shell = CreateShellWithSplashScreen();
+  ASSERT_EQ(shell->web_contents()->GetVisibility(), Visibility::VISIBLE);
+  EXPECT_FALSE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+
+  CallLoadSplashScreenWebContents(shell);
+  CallOnSplashScreenLoadComplete(shell);
+  CallOnSplashScreenVideoStarted(shell);
+  CallLoadProgressChanged(shell, 1.0);
+  ASSERT_EQ(shell->web_contents()->GetVisibility(), Visibility::HIDDEN);
+  EXPECT_TRUE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+
+  EXPECT_CALL(*platform_, UpdateContents(shell)).Times(1);
+  task_environment()->FastForwardBy(base::Milliseconds(1600));
+  ASSERT_TRUE(HasSwitchedToMainFrame(shell));
+  ASSERT_EQ(shell->web_contents()->GetVisibility(), Visibility::VISIBLE);
+  EXPECT_FALSE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+
+  EXPECT_CALL(*platform_, DestroyShell(shell));
+  EXPECT_CALL(*platform_, CleanUp(shell));
+  shell->Close();
+}
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 
 TEST_F(SplashScreenTest,
        VideoSplashScreenKeepsMainPageVisibleIfHidingDisabled) {

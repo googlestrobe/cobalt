@@ -140,6 +140,24 @@ std::pair<void*, intptr_t> ReuseAllocatorBase::AllocateNewFallbackBlock(
   return {nullptr, -1};
 }
 
+size_t ReuseAllocatorBase::ReleaseFallbackBlocksAfter(size_t keep_blocks) {
+  if (fallback_allocations_.size() <= keep_blocks) {
+    return 0;
+  }
+  SB_DCHECK(!has_pending_decommits_);
+  size_t released = 0;
+  for (size_t i = keep_blocks; i < fallback_allocations_.size(); ++i) {
+    SB_DCHECK_EQ(fallback_allocations_[i].state, kActiveInUse);
+    fallback_allocator_->Free(fallback_allocations_[i].address);
+    released += fallback_allocations_[i].size;
+  }
+  fallback_allocations_.erase(fallback_allocations_.begin() + keep_blocks,
+                              fallback_allocations_.end());
+  SB_DCHECK_GE(capacity_, released);
+  capacity_ -= released;
+  return released;
+}
+
 // static
 size_t ReuseAllocatorBase::NextHeadroomBlockSize(size_t block_size,
                                                  size_t shortfall) {

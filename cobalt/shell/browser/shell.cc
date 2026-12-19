@@ -16,6 +16,7 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -109,6 +110,7 @@ using ::starboard::StarboardBridge;
 
 #if BUILDFLAG(USE_STARBOARD_MEDIA)
 #include "media/base/starboard/sbmedia_interface.h"
+#include "media/starboard/decoder_buffer_allocator.h"
 #include "starboard/media.h"
 #endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 #include "starboard/system.h"
@@ -312,6 +314,19 @@ uint64_t GetSbWindowHandle() {
 // static constructor/destructor.
 // Acquired in Shell::Init(), released in Shell::Shutdown().
 ShellPlatformDelegate* g_platform = nullptr;
+
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+// The media pool's idle-block release only acts while the app is visible:
+// the app counts as hidden when every Shell's WebContents is.
+void UpdateAppConcealedForMedia() {
+  const std::vector<Shell*>& shells = Shell::windows();
+  media::DecoderBufferAllocator::SetAppConcealed(
+      std::all_of(shells.begin(), shells.end(), [](Shell* shell) {
+        return shell->web_contents() &&
+               shell->web_contents()->GetVisibility() == Visibility::HIDDEN;
+      }));
+}
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 }  // namespace
 
 std::vector<Shell*> Shell::windows_;
@@ -360,6 +375,9 @@ Shell::Shell(std::unique_ptr<WebContents> web_contents,
       web_contents_->GetMutableRendererPrefs());
 
   windows_.push_back(this);
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  UpdateAppConcealedForMedia();
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
 
   // Create browser-side mojo service component
   js_communication_host_ =
@@ -1528,6 +1546,13 @@ void Shell::Focus() {
 }
 
 void Shell::OnVisibilityChanged(Visibility visibility) {
+#if BUILDFLAG(USE_STARBOARD_MEDIA)
+  // Both lifecycle paths hide the WebContents before its media players are
+  // torn down: ShellPlatformDelegate::OnConceal() calls WasHidden() before
+  // SuspendAllMediaPlayers(), and on Android without the Starboard lifecycle
+  // CobaltActivity.onStop() hides it, and the page's own teardown follows.
+  UpdateAppConcealedForMedia();
+#endif  // BUILDFLAG(USE_STARBOARD_MEDIA)
   if (visibility == Visibility::VISIBLE && pending_focus_) {
     // Retry the pending focus now that the window is visible in Aura.
     Focus();

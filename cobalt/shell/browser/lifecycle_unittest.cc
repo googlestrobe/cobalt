@@ -27,6 +27,7 @@
 #include "content/test/test_web_contents.h"
 #include "media/base/media_util.h"
 #include "media/base/mock_filters.h"
+#include "media/starboard/decoder_buffer_allocator.h"
 #include "media/starboard/starboard_renderer.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -158,6 +159,8 @@ class LifecycleTest : public ShellTestBase {
       task_environment()->RunUntilIdle();
       shell_ = nullptr;
     }
+    // Shells set it, and nothing clears it when they close.
+    media::DecoderBufferAllocator::SetAppConcealed(false);
     hang_watcher_.reset();
     base::HangWatcher::UninitializeOnMainThreadForTesting();
     ShellTestBase::TearDown();
@@ -397,6 +400,69 @@ TEST_F(LifecycleTest, RevealBeforeConcealAckResumesHangWatcher) {
 
   Shell::OnReveal();
   EXPECT_TRUE(base::HangWatcher::IsEnabled());
+}
+
+// The media pool's idle-block release (kCobaltMediaPoolReleaseIdleBlocks)
+// follows the app's visibility: Shell tells DecoderBufferAllocator whether
+// every Shell's WebContents is hidden, at construction and from
+// OnVisibilityChanged().
+TEST_F(LifecycleTest, StartupHiddenMarksMediaPoolAppConcealed) {
+  media::DecoderBufferAllocator::SetAppConcealed(false);
+  CreateTestShell(false /* is_visible */);
+  EXPECT_TRUE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+}
+
+TEST_F(LifecycleTest, StartupVisibleMarksMediaPoolAppVisible) {
+  media::DecoderBufferAllocator::SetAppConcealed(true);
+  CreateTestShell(true /* is_visible */);
+  EXPECT_FALSE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+}
+
+// The Starboard lifecycle path: ShellPlatformDelegate conceals and reveals the
+// WebContents.
+TEST_F(LifecycleTest, ConcealAndRevealUpdateMediaPoolAppConcealed) {
+  CreateTestShell(true /* is_visible */);
+  ASSERT_FALSE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+
+  EXPECT_CALL(*platform_, OnConceal()).WillOnce([this]() {
+    platform_->ShellPlatformDelegate::OnConceal();
+  });
+  EXPECT_CALL(*platform_, ConcealShell(shell_));
+  Shell::OnConceal();
+  static_cast<cobalt::CobaltLifecycleManagerObserver*>(platform_)
+      ->OnAllFramesConcealed(shell_->web_contents());
+  base::RunLoop().RunUntilIdle();
+  ASSERT_EQ(shell_->web_contents()->GetVisibility(), Visibility::HIDDEN);
+  EXPECT_TRUE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+
+  platform_->AddWebContentsToRevealForTesting(shell_->web_contents());
+  EXPECT_CALL(*platform_, OnReveal()).WillOnce([this]() {
+    platform_->ShellPlatformDelegate::OnReveal();
+  });
+  EXPECT_CALL(*platform_, RevealShell(shell_))
+      .WillOnce(
+          [](content::Shell* shell) { shell->web_contents()->WasShown(); });
+  Shell::OnReveal();
+  static_cast<cobalt::CobaltLifecycleManagerObserver*>(platform_)
+      ->OnAllFramesVisible(shell_->web_contents());
+  ASSERT_EQ(shell_->web_contents()->GetVisibility(), Visibility::VISIBLE);
+  EXPECT_FALSE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+}
+
+// The Android path without the Starboard lifecycle: the activity hides and
+// shows the WebContents directly.
+TEST_F(LifecycleTest, WebContentsVisibilityUpdatesMediaPoolAppConcealed) {
+  CreateTestShell(true /* is_visible */);
+  ASSERT_FALSE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+
+  shell_->web_contents()->WasHidden();
+  EXPECT_TRUE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+
+  shell_->web_contents()->WasShown();
+  EXPECT_FALSE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
+
+  shell_->web_contents()->WasHidden();
+  EXPECT_TRUE(media::DecoderBufferAllocator::IsAppConcealedForTesting());
 }
 
 TEST_F(LifecycleTest, BlurFocus) {

@@ -90,6 +90,10 @@ class BidirectionalFitDecoderBufferAllocatorStrategy
     bidirectional_fit_allocator_.TryToDecommitOneBlock();
   }
 
+  size_t ReleaseIdleBlocks(size_t keep_blocks) override {
+    return bidirectional_fit_allocator_.ReleaseIdleBlocks(keep_blocks);
+  }
+
  private:
   // Used to determine if the memory allocated is large. The underlying logic
   // can be different.
