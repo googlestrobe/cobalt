@@ -244,7 +244,13 @@ void DecoderBufferAllocator::NotifyPlayerDestroyed() {
 
 // static
 void DecoderBufferAllocator::SetAppConcealed(bool concealed) {
-  g_app_concealed.store(concealed, std::memory_order_release);
+  const bool was_concealed =
+      g_app_concealed.exchange(concealed, std::memory_order_acq_rel);
+  // LOCAL ONLY (lab).
+  if (was_concealed != concealed) {
+    LOG(INFO) << "ASPOOL " << (concealed ? "conceal" : "reveal")
+              << LabFreeSpaceFields();
+  }
 }
 
 // static
