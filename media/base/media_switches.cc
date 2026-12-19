@@ -565,6 +565,21 @@ BASE_FEATURE_PARAM(bool,
 BASE_FEATURE(kCobaltMediaPoolSoftFail,
              "CobaltMediaPoolSoftFail",
              base::FEATURE_DISABLED_BY_DEFAULT);
+// When enabled on 32-bit builds, the DecoderBufferAllocator pool unmaps its
+// idle blocks when it becomes empty after an SbPlayer is destroyed (not after
+// a seek or flush), keeping only the first `keep_blocks` blocks it allocated.
+// The pool otherwise keeps every block it ever grew until the process exits,
+// and on 32-bit that address space is then unavailable to the next video
+// decoder. Takes effect only together with kCobaltMediaPoolSoftFail. Pools in a
+// decommit mode (DecoderBuffer.EnableConfigurableDecommitStrategy*,
+// kCobaltDecoderBufferDecommitOnMemoryPressure) are left alone. Has no effect
+// on 64-bit builds.
+BASE_FEATURE(kCobaltMediaPoolReleaseIdleBlocks,
+             "CobaltMediaPoolReleaseIdleBlocks",
+             base::FEATURE_DISABLED_BY_DEFAULT);
+const base::FeatureParam<int> kCobaltMediaPoolReleaseIdleBlocksKeepBlocks{
+    &kCobaltMediaPoolReleaseIdleBlocks,
+    "CobaltMediaPoolReleaseIdleBlocks_keep_blocks", 2};
 // When enabled, the MediaSource stream parsers parse appended data in place
 // rather than copying it into an internal byte queue. Cobalt retains the
 // ArrayBuffer passed to SourceBuffer.appendBuffer() until the StreamParser is

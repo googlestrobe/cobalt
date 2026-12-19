@@ -156,6 +156,8 @@ class StarboardMemoryAllocatorSoftFailTest : public ::testing::Test {
     MediaPoolDirectMap::SetMapFailAboveForTesting(std::nullopt);
     MediaPoolDirectMap::SetMapFailForTesting(false);
     MediaPoolDirectMap::SetEnabledForTesting(std::nullopt);
+    DecoderBufferAllocator::SetReleaseIdleBlocksForTesting(std::nullopt);
+    DecoderBufferAllocator::SetAppConcealed(false);
   }
 };
 
@@ -889,6 +891,236 @@ TEST_F(StarboardMemoryAllocatorSoftFailTest,
   auto handle = allocator.TryAllocate(DemuxerStream::VIDEO, 64 * 1024);
   ASSERT_NE(handle, DecoderBuffer::Allocator::kInvalidHandle);
   allocator.Free(DemuxerStream::VIDEO, handle, 64 * 1024);
+}
+
+template <typename ReuseAllocatorBase>
+void ExpectReleaseIdleBlocksKeepsFirstBlocks() {
+  const size_t base_blocks = MediaPoolDirectMap::BlockCountForTesting();
+  {
+    StarboardMemoryAllocator fallback(/*enable_decommit=*/false,
+                                      /*enable_page_alignment=*/false,
+                                      /*max_step_size=*/kPoolIncrement);
+    starboard::BidirectionalFitReuseAllocator<ReuseAllocatorBase> pool(
+        &fallback, kPoolIncrement, /*small_allocation_threshold=*/512,
+        kPoolIncrement);
+    // Grow the pool to four blocks with one live allocation per block.
+    void* frames[4];
+    for (auto& frame : frames) {
+      frame = pool.Allocate(kPoolIncrement - 1024);
+      ASSERT_NE(frame, nullptr);
+    }
+    ASSERT_EQ(pool.GetCapacity(), 4 * kPoolIncrement);
+    ASSERT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 4);
+
+    // Nothing is released while anything is allocated.
+    for (int i = 0; i < 3; ++i) {
+      pool.Free(frames[i]);
+    }
+    EXPECT_EQ(pool.ReleaseIdleBlocks(2), 0u);
+    EXPECT_EQ(pool.GetCapacity(), 4 * kPoolIncrement);
+
+    // Once idle, all but the first two blocks are unmapped.
+    pool.Free(frames[3]);
+    ASSERT_EQ(pool.GetAllocated(), 0u);
+    EXPECT_EQ(pool.ReleaseIdleBlocks(2), 2 * kPoolIncrement);
+    EXPECT_EQ(pool.GetCapacity(), 2 * kPoolIncrement);
+    EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 2);
+    EXPECT_EQ(pool.ReleaseIdleBlocks(2), 0u);
+
+    // The kept blocks serve allocations again, and the pool grows anew.
+    void* a = pool.Allocate(kPoolIncrement - 1024);
+    void* b = pool.Allocate(kPoolIncrement - 1024);
+    void* c = pool.Allocate(kPoolIncrement - 1024);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(c, nullptr);
+    memset(c, 0x5A, kPoolIncrement - 1024);
+    EXPECT_EQ(pool.GetCapacity(), 3 * kPoolIncrement);
+    EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 3);
+    pool.Free(a);
+    pool.Free(b);
+    pool.Free(c);
+
+    // Keeping zero blocks empties the pool.
+    ASSERT_EQ(pool.GetAllocated(), 0u);
+    EXPECT_EQ(pool.ReleaseIdleBlocks(0), 3 * kPoolIncrement);
+    EXPECT_EQ(pool.GetCapacity(), 0u);
+    EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks);
+    void* d = pool.Allocate(64 * 1024);
+    ASSERT_NE(d, nullptr);
+    pool.Free(d);
+  }
+  EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks);
+}
+
+TEST_F(StarboardMemoryAllocatorSoftFailTest,
+       EmbeddedMetadataPoolReleasesIdleBlocksBeyondKept) {
+  ExpectReleaseIdleBlocksKeepsFirstBlocks<
+      starboard::EmbeddedMetadataReuseAllocatorBase>();
+}
+
+TEST_F(StarboardMemoryAllocatorSoftFailTest,
+       ExternalMetadataPoolReleasesIdleBlocksBeyondKept) {
+  ExpectReleaseIdleBlocksKeepsFirstBlocks<
+      starboard::ExternalMetadataReuseAllocatorBase>();
+}
+
+TEST_F(StarboardMemoryAllocatorSoftFailTest,
+       DecoderBufferAllocatorReleasesIdleBlocksOnLastFree) {
+  DecoderBufferAllocator::SetReleaseIdleBlocksForTesting(2);
+  {
+    DecoderBufferAllocator allocator(
+        /*is_memory_pool_allocated_on_demand=*/false,
+        /*initial_capacity=*/kPoolIncrement,
+        /*allocation_unit=*/kPoolIncrement);
+    const size_t base_blocks = MediaPoolDirectMap::BlockCountForTesting();
+    constexpr size_t kFrame = kPoolIncrement - 1024;
+    DecoderBuffer::Allocator::Handle frames[4];
+    for (auto& frame : frames) {
+      frame = allocator.TryAllocate(DemuxerStream::VIDEO, kFrame);
+      ASSERT_NE(frame, DecoderBuffer::Allocator::kInvalidHandle);
+    }
+    ASSERT_EQ(allocator.GetCurrentMemoryCapacity(), 4 * kPoolIncrement);
+    ASSERT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 3);
+
+    // The player is destroyed while its buffers are still being freed.
+    for (int i = 0; i < 3; ++i) {
+      allocator.Free(DemuxerStream::VIDEO, frames[i], kFrame);
+    }
+    allocator.NotifyPlayerDestroyed();
+    EXPECT_EQ(allocator.GetCurrentMemoryCapacity(), 4 * kPoolIncrement);
+    allocator.Free(DemuxerStream::VIDEO, frames[3], kFrame);
+    EXPECT_EQ(allocator.GetCurrentMemoryCapacity(), 2 * kPoolIncrement);
+    EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 1);
+
+    // The next playback grows the pool again; emptying it without a player
+    // teardown (e.g. a seek) keeps the blocks.
+    auto big = allocator.TryAllocate(DemuxerStream::VIDEO, 2 * kPoolIncrement);
+    ASSERT_NE(big, DecoderBuffer::Allocator::kInvalidHandle);
+    allocator.Free(DemuxerStream::VIDEO, big, 2 * kPoolIncrement);
+    // (The 8 MiB frame needed its own block, slightly over 8 MiB.)
+    EXPECT_GT(allocator.GetCurrentMemoryCapacity(), 4 * kPoolIncrement);
+
+    // A teardown of an already empty pool releases at once.
+    allocator.NotifyPlayerDestroyed();
+    EXPECT_EQ(allocator.GetCurrentMemoryCapacity(), 2 * kPoolIncrement);
+  }
+}
+
+TEST_F(StarboardMemoryAllocatorSoftFailTest,
+       DecommitModePoolsDontReleaseIdleBlocks) {
+  for (bool only_on_memory_pressure : {false, true}) {
+    StarboardMemoryAllocator fallback(/*enable_decommit=*/true,
+                                      /*enable_page_alignment=*/false,
+                                      /*max_step_size=*/kPoolIncrement);
+    starboard::BidirectionalFitReuseAllocator<
+        starboard::EmbeddedMetadataReuseAllocatorBase>
+        pool(&fallback, kPoolIncrement, /*small_allocation_threshold=*/512,
+             kPoolIncrement,
+             /*enable_decommit_on_idle=*/!only_on_memory_pressure,
+             /*retain_blocks=*/0, /*conservative_decommit_blocks=*/0,
+             /*aggressive_decommit_on_suspend=*/false,
+             /*memset_on_reclaim=*/false, /*mark_as_cold_on_reclaim=*/false,
+             only_on_memory_pressure);
+    void* a = pool.Allocate(kPoolIncrement - 1024);
+    void* b = pool.Allocate(kPoolIncrement - 1024);
+    void* c = pool.Allocate(kPoolIncrement - 1024);
+    ASSERT_NE(c, nullptr);
+    pool.Free(a);
+    pool.Free(b);
+    pool.Free(c);
+    ASSERT_EQ(pool.GetAllocated(), 0u);
+    EXPECT_EQ(pool.ReleaseIdleBlocks(1), 0u) << only_on_memory_pressure;
+    EXPECT_EQ(pool.GetCapacity(), 3 * kPoolIncrement);
+  }
+}
+
+TEST_F(StarboardMemoryAllocatorSoftFailTest,
+       DecoderBufferAllocatorAllocationCancelsPendingRelease) {
+  DecoderBufferAllocator::SetReleaseIdleBlocksForTesting(1);
+  DecoderBufferAllocator allocator(/*is_memory_pool_allocated_on_demand=*/false,
+                                   /*initial_capacity=*/kPoolIncrement,
+                                   /*allocation_unit=*/kPoolIncrement);
+  constexpr size_t kFrame = kPoolIncrement - 1024;
+  auto old_a = allocator.TryAllocate(DemuxerStream::VIDEO, kFrame);
+  auto old_b = allocator.TryAllocate(DemuxerStream::VIDEO, kFrame);
+  ASSERT_NE(old_b, DecoderBuffer::Allocator::kInvalidHandle);
+  // The old player is destroyed, but the next one allocates before the old
+  // buffers are gone: the pool's later emptying isn't a teardown.
+  allocator.NotifyPlayerDestroyed();
+  auto next = allocator.TryAllocate(DemuxerStream::VIDEO, kFrame);
+  ASSERT_NE(next, DecoderBuffer::Allocator::kInvalidHandle);
+  allocator.Free(DemuxerStream::VIDEO, old_a, kFrame);
+  allocator.Free(DemuxerStream::VIDEO, old_b, kFrame);
+  allocator.Free(DemuxerStream::VIDEO, next, kFrame);
+  EXPECT_EQ(allocator.GetCurrentMemoryCapacity(), 3 * kPoolIncrement);
+}
+
+TEST_F(StarboardMemoryAllocatorSoftFailTest,
+       DecoderBufferAllocatorReleasesOnlyWhileVisible) {
+  DecoderBufferAllocator::SetReleaseIdleBlocksForTesting(1);
+  DecoderBufferAllocator allocator(/*is_memory_pool_allocated_on_demand=*/false,
+                                   /*initial_capacity=*/kPoolIncrement,
+                                   /*allocation_unit=*/kPoolIncrement);
+  constexpr size_t kFrame = kPoolIncrement - 1024;
+  DecoderBuffer::Allocator::Handle frames[3];
+  auto allocate_all = [&] {
+    for (auto& frame : frames) {
+      frame = allocator.TryAllocate(DemuxerStream::VIDEO, kFrame);
+      ASSERT_NE(frame, DecoderBuffer::Allocator::kInvalidHandle);
+    }
+    ASSERT_EQ(allocator.GetCurrentMemoryCapacity(), 3 * kPoolIncrement);
+  };
+
+  // A teardown while hidden doesn't arm the release.
+  ASSERT_NO_FATAL_FAILURE(allocate_all());
+  DecoderBufferAllocator::SetAppConcealed(true);
+  for (auto& frame : frames) {
+    allocator.Free(DemuxerStream::VIDEO, frame, kFrame);
+  }
+  allocator.NotifyPlayerDestroyed();
+  EXPECT_EQ(allocator.GetCurrentMemoryCapacity(), 3 * kPoolIncrement);
+
+  // Nor does one while hidden whose buffers are freed after the app is
+  // visible again.
+  ASSERT_NO_FATAL_FAILURE(allocate_all());
+  allocator.Free(DemuxerStream::VIDEO, frames[0], kFrame);
+  allocator.Free(DemuxerStream::VIDEO, frames[1], kFrame);
+  allocator.NotifyPlayerDestroyed();
+  DecoderBufferAllocator::SetAppConcealed(false);
+  allocator.Free(DemuxerStream::VIDEO, frames[2], kFrame);
+  EXPECT_EQ(allocator.GetCurrentMemoryCapacity(), 3 * kPoolIncrement);
+
+  // A teardown while visible does.
+  allocator.NotifyPlayerDestroyed();
+  EXPECT_EQ(allocator.GetCurrentMemoryCapacity(), kPoolIncrement);
+
+  // A release armed while visible doesn't fire if the pool empties while
+  // hidden.
+  ASSERT_NO_FATAL_FAILURE(allocate_all());
+  allocator.Free(DemuxerStream::VIDEO, frames[0], kFrame);
+  allocator.Free(DemuxerStream::VIDEO, frames[1], kFrame);
+  allocator.NotifyPlayerDestroyed();
+  DecoderBufferAllocator::SetAppConcealed(true);
+  allocator.Free(DemuxerStream::VIDEO, frames[2], kFrame);
+  EXPECT_EQ(allocator.GetCurrentMemoryCapacity(), 3 * kPoolIncrement);
+}
+
+TEST_F(StarboardMemoryAllocatorSoftFailTest,
+       DecoderBufferAllocatorKeepsIdleBlocksByDefault) {
+  DecoderBufferAllocator allocator(/*is_memory_pool_allocated_on_demand=*/false,
+                                   /*initial_capacity=*/kPoolIncrement,
+                                   /*allocation_unit=*/kPoolIncrement);
+  constexpr size_t kFrame = kPoolIncrement - 1024;
+  auto a = allocator.TryAllocate(DemuxerStream::VIDEO, kFrame);
+  auto b = allocator.TryAllocate(DemuxerStream::VIDEO, kFrame);
+  auto c = allocator.TryAllocate(DemuxerStream::VIDEO, kFrame);
+  ASSERT_NE(c, DecoderBuffer::Allocator::kInvalidHandle);
+  allocator.Free(DemuxerStream::VIDEO, a, kFrame);
+  allocator.Free(DemuxerStream::VIDEO, b, kFrame);
+  allocator.Free(DemuxerStream::VIDEO, c, kFrame);
+  allocator.NotifyPlayerDestroyed();
+  EXPECT_EQ(allocator.GetCurrentMemoryCapacity(), 3 * kPoolIncrement);
 }
 
 using StarboardMemoryAllocatorSoftFailDeathTest =

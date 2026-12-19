@@ -17,6 +17,7 @@
 #include <sys/mman.h>  // For MADV_COLD
 
 #include <algorithm>
+#include <atomic>
 
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
@@ -28,6 +29,7 @@
 #include "media/base/starboard/sbmedia_histograms.h"
 #include "media/base/starboard/sbmedia_interface.h"
 #include "media/starboard/bidirectional_fit_decoder_buffer_allocator_strategy.h"
+#include "media/starboard/media_pool_direct_map.h"
 #include "starboard/common/allocator.h"
 #include "starboard/common/embedded_metadata_reuse_allocator_base.h"
 #include "starboard/common/log.h"
@@ -49,6 +51,11 @@ const char* ToString(bool value) {
   return value ? "enabled" : "disabled";
 }
 
+std::optional<size_t> g_release_idle_keep_blocks_for_testing;
+
+// See DecoderBufferAllocator::SetAppConcealed().
+std::atomic<bool> g_app_concealed{false};
+
 }  // namespace
 
 DecoderBufferAllocator::DecoderBufferAllocator()
@@ -64,6 +71,24 @@ DecoderBufferAllocator::DecoderBufferAllocator(
     : is_memory_pool_allocated_on_demand_(is_memory_pool_allocated_on_demand),
       initial_capacity_(initial_capacity),
       allocation_unit_(allocation_unit) {
+  if (g_release_idle_keep_blocks_for_testing) {
+    release_idle_blocks_ = true;
+    release_idle_keep_blocks_ = *g_release_idle_keep_blocks_for_testing;
+  } else {
+#if defined(ARCH_CPU_32_BITS)
+    // Requires CobaltMediaPoolSoftFail: without it, every released block
+    // would come back as a fatal posix_memalign() on the next playback.
+    // Reading the param would also activate the feature's field trial, so
+    // read it only when the feature is in effect.
+    release_idle_blocks_ =
+        MediaPoolDirectMap::IsEnabled() &&
+        base::FeatureList::IsEnabled(kCobaltMediaPoolReleaseIdleBlocks);
+    if (release_idle_blocks_) {
+      release_idle_keep_blocks_ = static_cast<size_t>(
+          std::max(0, kCobaltMediaPoolReleaseIdleBlocksKeepBlocks.Get()));
+    }
+#endif  // defined(ARCH_CPU_32_BITS)
+  }
   if (base::FeatureList::IsEnabled(
           media::kCobaltDisableDecoderBufferAllocator)) {
     LOG(INFO) << "DecoderBufferAllocator is disabled via feature flag.";
@@ -116,6 +141,34 @@ DecoderBufferAllocator::~DecoderBufferAllocator() {
 }
 
 // static
+void DecoderBufferAllocator::SetReleaseIdleBlocksForTesting(
+    std::optional<size_t> keep_blocks) {
+  g_release_idle_keep_blocks_for_testing = keep_blocks;
+}
+
+void DecoderBufferAllocator::NotifyPlayerDestroyed() {
+  if (!release_idle_blocks_) {
+    return;
+  }
+  if (g_app_concealed.load(std::memory_order_acquire)) {
+    return;
+  }
+  base::AutoLock scoped_lock(mutex_);
+  release_on_idle_pending_ = true;
+  MaybeReleaseIdleBlocks_Locked();
+}
+
+// static
+void DecoderBufferAllocator::SetAppConcealed(bool concealed) {
+  g_app_concealed.store(concealed, std::memory_order_release);
+}
+
+// static
+bool DecoderBufferAllocator::IsAppConcealedForTesting() {
+  return g_app_concealed.load(std::memory_order_acquire);
+}
+
+// static
 DecoderBufferAllocator* DecoderBufferAllocator::Get() {
   return static_cast<DecoderBufferAllocator*>(DecoderBuffer::Allocator::Get());
 }
@@ -162,8 +215,12 @@ DecoderBuffer::Allocator::Handle DecoderBufferAllocator::TryAllocate(
     // An idle on-demand pool may have just mapped its initial block; release
     // it as the last Free() would, since no handle will come back.
     MaybeResetStrategy_Locked();
+    MaybeReleaseIdleBlocks_Locked();
     return kInvalidHandle;
   }
+
+  // A new player is filling the pool: a later emptying isn't a teardown.
+  release_on_idle_pending_ = false;
 
 #if !BUILDFLAG(COBALT_IS_RELEASE_BUILD)
   if (starboard::Allocator::ExtraLogLevel() >= 2) {
@@ -201,6 +258,26 @@ void DecoderBufferAllocator::Free(DemuxerStream::Type type,
 #endif  // !BUILDFLAG(COBALT_IS_RELEASE_BUILD)
 
   MaybeResetStrategy_Locked();
+  MaybeReleaseIdleBlocks_Locked();
+}
+
+void DecoderBufferAllocator::MaybeReleaseIdleBlocks_Locked() {
+  mutex_.AssertAcquired();
+  if (!release_on_idle_pending_ || !strategy_ ||
+      strategy_->GetAllocated() != 0) {
+    return;
+  }
+  release_on_idle_pending_ = false;
+  // A release armed in the foreground doesn't fire while the app is hidden.
+  if (g_app_concealed.load(std::memory_order_acquire)) {
+    return;
+  }
+  const size_t released =
+      strategy_->ReleaseIdleBlocks(release_idle_keep_blocks_);
+  if (released > 0) {
+    VLOG(1) << "Released " << released << " bytes of idle media pool blocks; "
+            << strategy_->GetCapacity() << " bytes remain.";
+  }
 }
 
 void DecoderBufferAllocator::MaybeResetStrategy_Locked() {
@@ -214,6 +291,7 @@ void DecoderBufferAllocator::MaybeResetStrategy_Locked() {
     LOG(INFO) << "Freeing " << strategy_->GetCapacity()
               << " bytes of decoder buffer pool.";
     strategy_.reset();
+    release_on_idle_pending_ = false;
   }
 }
 

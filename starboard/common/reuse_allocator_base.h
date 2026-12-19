@@ -143,6 +143,13 @@ class ReuseAllocatorBase : public Allocator {
   // Reclaims all backing allocations to the base idle pool (subclass-driven).
   void ReclaimFallbackBlocks();
 
+  // Returns every fallback block after the first `keep_blocks` (the earliest
+  // allocated) to the fallback allocator and returns the bytes released. The
+  // caller must have nothing allocated from any block, must not use a
+  // decommit mode (blocks must be kActiveInUse), and must drop its own
+  // records of the released blocks (e.g. its free blocks) first.
+  size_t ReleaseFallbackBlocksAfter(size_t keep_blocks);
+
   // Enumerates fallback backing allocations. Templated to allow zero-cost
   // compiler inlining for capturing lambdas and avoid std::function overhead.
   template <typename Func>
