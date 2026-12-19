@@ -21,9 +21,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <limits>
 #include <optional>
+#include <vector>
 
 #include "base/test/gtest_util.h"
+#include "build/build_config.h"
 #include "media/base/decoder_buffer.h"
 #include "media/base/demuxer_stream.h"
 #include "media/starboard/decoder_buffer_allocator.h"
@@ -699,6 +702,178 @@ TEST_F(StarboardMemoryAllocatorSoftFailTest, FailedHeadroomKeepsIdleBlockIdle) {
   pool.DecommitAllDecommitableBlocks(/*include_retained_blocks=*/true);
   EXPECT_EQ(fallback.decommits(), 1);
 }
+
+// mincore() and Linux MADV_DONTNEED semantics (dropped pages read back as
+// zero).
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_ANDROID)
+// Returns how many pages of the page-aligned range [`start`, `start` + `size`)
+// are resident.
+size_t ResidentPages(const void* start, size_t size) {
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  std::vector<unsigned char> residency((size + page_size - 1) / page_size);
+  int result;
+  do {
+    result = mincore(const_cast<void*>(start), size, residency.data());
+  } while (result != 0 && errno == EAGAIN);
+  if (result != 0) {
+    ADD_FAILURE() << "mincore() failed: " << strerror(errno);
+    return 0;
+  }
+  return static_cast<size_t>(
+      std::count_if(residency.begin(), residency.end(),
+                    [](unsigned char page) { return (page & 1) != 0; }));
+}
+
+// The decommit strategies (DecoderBuffer.EnableConfigurableDecommitStrategyV3,
+// kCobaltDecoderBufferDecommitOnMemoryPressure) madvise() idle pool blocks
+// through StarboardMemoryAllocator::Decommit(). That must work on
+// MediaPoolDirectMap blocks, and must leave them mapped and tracked.
+TEST_F(StarboardMemoryAllocatorSoftFailTest,
+       DecommitReleasesMediaPoolDirectMapPages) {
+  StarboardMemoryAllocator allocator(/*enable_decommit=*/true,
+                                     /*enable_page_alignment=*/true,
+                                     /*max_step_size=*/kPoolIncrement);
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  const size_t base_blocks = MediaPoolDirectMap::BlockCountForTesting();
+
+  size_t size = kPoolIncrement;
+  uint8_t* block =
+      static_cast<uint8_t*>(allocator.AllocateForAlignment(&size, 1));
+  ASSERT_NE(block, nullptr);
+  ASSERT_EQ(size, kPoolIncrement);
+  ASSERT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 1);
+  const size_t pages = size / page_size;
+
+  memset(block, 0x5A, size);
+  // Memory pressure could reclaim a few pages already.
+  EXPECT_GE(ResidentPages(block, size), pages / 2);
+
+  // kCold only ages the pages; their contents stay.
+  allocator.Decommit(block, size, DecommitMode::kCold);
+  EXPECT_EQ(block[0], 0x5A);
+  EXPECT_EQ(block[size - 1], 0x5A);
+
+  // kAggressive (MADV_DONTNEED) drops every page, which then reads as zero.
+  allocator.Decommit(block, size, DecommitMode::kAggressive);
+  EXPECT_EQ(ResidentPages(block, size), 0u);
+  EXPECT_EQ(block[0], 0);
+  EXPECT_EQ(block[size - 1], 0);
+
+  // The block stays writable, and an unaligned range keeps its partial first
+  // and last pages.
+  memset(block, 0x6B, size);
+  allocator.Decommit(block + 1, size - 2, DecommitMode::kAggressive);
+  EXPECT_LE(ResidentPages(block, size), 2u);
+  EXPECT_EQ(block[0], 0x6B);
+  EXPECT_EQ(block[page_size - 1], 0x6B);
+  EXPECT_EQ(block[size - page_size], 0x6B);
+  EXPECT_EQ(block[size - 1], 0x6B);
+  EXPECT_EQ(block[page_size], 0);
+
+  // kConservative (MADV_FREE, or MADV_DONTNEED where the kernel lacks it)
+  // leaves the block usable.
+  memset(block, 0x7C, size);
+  allocator.Decommit(block, size, DecommitMode::kConservative);
+  block[0] = 0x01;
+  block[size - 1] = 0x02;
+  EXPECT_EQ(block[0], 0x01);
+  EXPECT_EQ(block[size - 1], 0x02);
+
+  // None of this unmapped the block: Free() still finds and unmaps it.
+  EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 1);
+  allocator.Free(block);
+  EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks);
+}
+
+// Records the decommits of idle blocks.
+class DecommitRecordingAllocator : public StarboardMemoryAllocator {
+ public:
+  struct Decommitted {
+    void* memory;
+    size_t size;
+    DecommitMode mode;
+  };
+
+  using StarboardMemoryAllocator::StarboardMemoryAllocator;
+  void Decommit(void* memory, size_t size, DecommitMode mode) override {
+    decommits_.push_back({memory, size, mode});
+    StarboardMemoryAllocator::Decommit(memory, size, mode);
+  }
+  const std::vector<Decommitted>& decommits() const { return decommits_; }
+
+ private:
+  std::vector<Decommitted> decommits_;
+};
+
+TEST_F(StarboardMemoryAllocatorSoftFailTest,
+       DecommitOnIdleStrategyDecommitsMediaPoolDirectMapBlocks) {
+  constexpr size_t kFrameSize = 3 * 1024 * 1024;
+  const size_t base_blocks = MediaPoolDirectMap::BlockCountForTesting();
+  {
+    // As the V3 decommit strategy configures the pool (decommit on idle,
+    // page-aligned blocks), keeping one block, lazily freeing the next and
+    // dropping the rest.
+    DecommitRecordingAllocator fallback(/*enable_decommit=*/true,
+                                        /*enable_page_alignment=*/true,
+                                        /*max_step_size=*/kPoolIncrement);
+    starboard::BidirectionalFitReuseAllocator<
+        starboard::EmbeddedMetadataReuseAllocatorBase>
+        pool(&fallback, /*initial_capacity=*/0,
+             /*small_allocation_threshold=*/512, kPoolIncrement,
+             /*enable_decommit_on_idle=*/true, /*retain_blocks=*/1,
+             /*conservative_decommit_blocks=*/1,
+             /*aggressive_decommit_on_suspend=*/false,
+             /*memset_on_reclaim=*/false, /*mark_as_cold_on_reclaim=*/false,
+             /*enable_decommit_only_on_memory_pressure=*/false);
+
+    // Three frames that each need a block of their own.
+    void* frames[3];
+    for (void*& frame : frames) {
+      frame = pool.Allocate(kFrameSize);
+      ASSERT_NE(frame, nullptr);
+      memset(frame, 0x5A, kFrameSize);
+    }
+    ASSERT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 3);
+    for (void* frame : frames) {
+      pool.Free(frame);
+    }
+    ASSERT_EQ(pool.GetAllocated(), 0u);
+
+    // The periodic decommit task, past its grace delay: the newest block is
+    // dropped, then the middle one is lazily freed.
+    pool.TryToDecommitOneBlock(std::numeric_limits<int64_t>::max());
+    pool.TryToDecommitOneBlock(std::numeric_limits<int64_t>::max());
+    ASSERT_EQ(fallback.decommits().size(), 2u);
+    const auto& dropped = fallback.decommits()[0];
+    EXPECT_EQ(dropped.mode, DecommitMode::kAggressive);
+    EXPECT_EQ(dropped.size, kPoolIncrement);
+    EXPECT_EQ(ResidentPages(dropped.memory, dropped.size), 0u);
+    EXPECT_EQ(fallback.decommits()[1].mode, DecommitMode::kConservative);
+
+    // Memory pressure drops the rest, the retained block included.
+    pool.DecommitAllDecommitableBlocks(/*include_retained_blocks=*/true);
+    ASSERT_EQ(fallback.decommits().size(), 4u);
+    for (size_t i = 2; i < 4; ++i) {
+      const auto& decommitted = fallback.decommits()[i];
+      EXPECT_EQ(decommitted.mode, DecommitMode::kAggressive);
+      EXPECT_EQ(ResidentPages(decommitted.memory, decommitted.size), 0u);
+    }
+
+    // The blocks stay mapped, and the pool reuses them without growing.
+    EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 3);
+    const size_t capacity = pool.GetCapacity();
+    void* frame = pool.Allocate(kFrameSize);
+    ASSERT_NE(frame, nullptr);
+    memset(frame, 0x6B, kFrameSize);
+    EXPECT_EQ(static_cast<const uint8_t*>(frame)[kFrameSize - 1], 0x6B);
+    EXPECT_EQ(pool.GetCapacity(), capacity);
+    EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks + 3);
+    pool.Free(frame);
+  }
+  // Destroying the pool unmapped its blocks.
+  EXPECT_EQ(MediaPoolDirectMap::BlockCountForTesting(), base_blocks);
+}
+#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_ANDROID)
 
 TEST_F(StarboardMemoryAllocatorSoftFailTest,
        InitialCapacityFailureStartsEmptyAndGrowsLater) {
